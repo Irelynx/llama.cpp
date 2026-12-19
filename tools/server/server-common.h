@@ -42,6 +42,27 @@ using json = common_json;
 
 using raw_buffer = std::vector<uint8_t>;
 
+// OpenAI-style "detail" hint on image content parts
+enum server_media_detail {
+    MEDIA_DETAIL_AUTO, // size the image using the request token limits (default)
+    MEDIA_DETAIL_LOW,  // pin the image to the minimum token budget
+    MEDIA_DETAIL_HIGH, // pin the image to the maximum token budget
+};
+
+// per-request media processing options, used by the tokenize paths
+struct server_media_options {
+    // image token limits, already resolved and clamped; -1 = context defaults
+    int min_tokens = -1;
+    int max_tokens = -1;
+
+    // per-file detail hints, must be parallel to the files vector; empty = all auto
+    std::vector<server_media_detail> details;
+
+    server_media_detail detail_at(size_t idx) const {
+        return idx < details.size() ? details[idx] : MEDIA_DETAIL_AUTO;
+    }
+};
+
 template <typename T>
 static T json_value(const json & body, const std::string & key, const T & default_value) {
     // Fallback null to default value
@@ -328,8 +349,9 @@ server_tokens process_mtmd_prompt(
                                         mtmd_context * mctx,
                                         const std::string & prompt,
                                         const std::vector<raw_buffer> & files,
-                                         const mtmd_helper_init_opt & init_opt,
-                                          bool is_placeholder = false);
+                                        const mtmd_helper_init_opt & init_opt,
+                                        const server_media_options & media_options = {}
+                                        bool is_placeholder = false);
 
 // decode one media url (http/file/data-uri) into out_files; throws on failure
 void handle_media(std::vector<raw_buffer> & out_files, const std::string & url, const std::string & media_path, bool allow_private_urls);
@@ -344,6 +366,7 @@ server_tokens tokenize_chat_prompt(
                                         const std::vector<raw_buffer> & files,
                                         bool chat_input_special,
                                         const mtmd_helper_init_opt & init_opt,
+                                        const server_media_options & media_options = {},
                                         bool is_placeholder = false);
 
 /**
@@ -365,7 +388,8 @@ std::vector<server_tokens> tokenize_input_prompts(
                                         const json & json_prompt,
                                         bool add_special,
                                         bool parse_special,
-                                        const mtmd_helper_init_opt & init_opt);
+                                        const mtmd_helper_init_opt & init_opt,
+                                        const server_media_options & media_options = {});
 
 // tokenize a single prompt, see tokenize_input_prompts() for the supported shapes
 server_tokens tokenize_input_subprompt(
@@ -374,7 +398,8 @@ server_tokens tokenize_input_subprompt(
                                         const json & json_prompt,
                                         bool add_special,
                                         bool parse_special,
-                                        const mtmd_helper_init_opt & init_opt);
+                                        const mtmd_helper_init_opt & init_opt,
+                                        const server_media_options & media_options = {});
 
 //
 // OAI utils
@@ -409,6 +434,7 @@ json oaicompat_chat_params_parse(
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
     common_chat_session & out_session,
+    std::vector<server_media_detail> & out_details,
     bool allow_media_marker_parts = false); // only for messages built by the server, never from the request
 
 // used by /embeddings endpoint, content has the same format as a chat message content array
@@ -419,7 +445,8 @@ server_tokens tokenize_oai_content_array(
     json content,
     bool add_special,
     bool parse_special,
-    const mtmd_helper_init_opt & init_opt);
+    const mtmd_helper_init_opt & init_opt,
+    const server_media_options & media_options = {});
 
 // TODO: move it to server-task.cpp
 json format_embeddings_response_oaicompat(

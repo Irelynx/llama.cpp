@@ -105,14 +105,19 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
                     } else if (type == "input_image") {
                         // While `detail` is marked as required,
                         // it has default value("auto") and can be omitted.
+                        // note: "detail" is forwarded to the image_url part
 
                         if (!input_item.contains("image_url")) {
                             throw std::invalid_argument("'image_url' is required");
                         }
+                        json image_url = json {
+                            {"url", input_item.at("image_url")}
+                        };
+                        if (input_item.contains("detail") && !input_item.at("detail").is_null()) {
+                            image_url["detail"] = input_item.at("detail");
+                        }
                         chatcmpl_content.push_back({
-                            {"image_url", json {
-                                {"url", input_item.at("image_url")}
-                            }},
+                            {"image_url", image_url},
                             {"type", "image_url"},
                         });
                     } else if (type == "input_file") {
@@ -242,10 +247,15 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
                             if (!chatcmpl_output.contains("image_url")) {
                                 throw std::invalid_argument("'image_url' is required");
                             }
+                            const json detail = json_value(chatcmpl_output, "detail", json());
                             chatcmpl_output["type"] = "image_url";
-                            chatcmpl_output["image_url"] = json {
+                            json image_url = json {
                                 {"url", chatcmpl_output.at("image_url")}
                             };
+                            if (!detail.is_null()) {
+                                image_url["detail"] = detail;
+                            }
+                            chatcmpl_output["image_url"] = image_url;
                         }
                     }
                     chatcmpl_messages.push_back(json {
@@ -650,7 +660,7 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
     }
 
     // Pass through common params
-    for (const auto & key : {"temperature", "top_p", "top_k", "stream", "chat_template_kwargs", "id_slot"}) {
+    for (const auto & key : {"temperature", "top_p", "top_k", "stream", "chat_template_kwargs", "id_slot", "image_min_tokens", "image_max_tokens"}) {
         if (body.contains(key)) {
             oai_body[key] = body.at(key);
         }

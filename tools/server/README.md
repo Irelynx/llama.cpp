@@ -187,8 +187,8 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--mmproj-auto, --no-mmproj, --no-mmproj-auto` | whether to use multimodal projector file (if available), useful when using -hf (default: enabled)<br/>(env: LLAMA_ARG_MMPROJ_AUTO) |
 | `--mmproj-offload, --no-mmproj-offload` | whether to enable GPU offloading for multimodal projector (default: enabled)<br/>(env: LLAMA_ARG_MMPROJ_OFFLOAD) |
 | `-mmdev, --mmproj-device DEVICE` | device to use for multimodal projector (none = don't offload, default: follows --device)<br/>use --list-devices to see a list of available devices<br/>(env: MTMD_BACKEND_DEVICE) |
-| `--image-min-tokens N` | minimum number of tokens each image can take, only used by vision models with dynamic resolution (default: read from model)<br/>(env: LLAMA_ARG_IMAGE_MIN_TOKENS) |
-| `--image-max-tokens N` | maximum number of tokens each image can take, only used by vision models with dynamic resolution (default: read from model)<br/>(env: LLAMA_ARG_IMAGE_MAX_TOKENS) |
+| `--image-min-tokens N` | minimum number of tokens each image can take, only used by vision models with dynamic resolution (default: read from model); can be overridden per request with `image_min_tokens`, see [Image token limits](#image-token-limits)<br/>(env: LLAMA_ARG_IMAGE_MIN_TOKENS) |
+| `--image-max-tokens N` | maximum number of tokens each image can take, only used by vision models with dynamic resolution (default: read from model); can be overridden per request with `image_max_tokens`, see [Image token limits](#image-token-limits)<br/>(env: LLAMA_ARG_IMAGE_MAX_TOKENS) |
 | `--mtmd-batch-max-tokens N` | maximum number of image tokens per batch when encoding images (default: 1024)<br/>(env: LLAMA_ARG_MTMD_BATCH_MAX_TOKENS) |
 | `--video-fps N` | target video frame rate (default: 4.0)<br/>(env: LLAMA_ARG_VIDEO_FPS) |
 | `--video-timestamp-interval N` | interval in milliseconds between text timestamps (default: 5000)<br/>(env: LLAMA_ARG_VIDEO_TIMESTAMP_INTERVAL) |
@@ -561,6 +561,10 @@ Multiple prompts are also supported. In this case, the completion result will be
   - Mixed types: `[[12, 34, "string", 56, 78], [12, 34, 56], "string", { "prompt_string": "string" }]`
 
 Note for `multimodal_data` in JSON object prompts. This should be an array of strings, containing base64 encoded multimodal data such as images and audio. There must be an identical number of MTMD media markers in the string prompt element which act as placeholders for the data provided to this parameter. The multimodal data files will be substituted in order. The marker string (e.g. `<__media__>`) can be found by calling `mtmd_default_marker()` defined in [the MTMD C API](https://github.com/ggml-org/llama.cpp/blob/5fd160bbd9d70b94b5b11b0001fd7f477005e4a0/tools/mtmd/mtmd.h#L87). A client *must not* specify this field unless the server has the multimodal capability. Clients should check `/models` or `/v1/models` for the `multimodal` capability before a multimodal request.
+
+`image_min_tokens`: Optional per-request override of `--image-min-tokens`: the minimum number of tokens each image in this request can take. See [Image token limits](#image-token-limits) for the exact semantics. Default: use the server value.
+
+`image_max_tokens`: Optional per-request override of `--image-max-tokens`: the maximum number of tokens each image in this request can take. See [Image token limits](#image-token-limits) for the exact semantics. Default: use the server value.
 
 `temperature`: Adjust the randomness of the generated text. Default: `0.8`
 
@@ -1527,6 +1531,7 @@ For multimodal input (typed content, `messages[i].content[j]`):
 - If `type == "image_url"`:
     - `image_url.url` can be a remote URL, base64 (raw or URI-encoded via `data:image/...;base64`) or path to local file
     - Accepts jpeg, png, gif, bmp, tga and pnm (decoded by `Wuffs`); webp needs ffmpeg in PATH
+    - `image_url.detail` is an OpenAI-compatible hint for the image token budget: `low` pins the image to the minimum token budget, `high` pins it to the maximum token budget, `auto` sizes it naturally within the token limits. See [Image token limits](#image-token-limits)
 - If `type == "input_audio"`:
     - Either `input_audio.data` or `input_audio.url` can be specified, can be a remote URL, raw base64 or path to local file
     - Accepts formats supported by `miniaudio` (mp3, wav, flac)
@@ -1536,6 +1541,31 @@ For multimodal input (typed content, `messages[i].content[j]`):
     - Accepts formats supported by `ffmpeg`
     - Models that hear their video (LFM3-Omni) also get its soundtrack, the audio of each group of frames follows them
 - Note: for local file, make sure to set `--media-path`. File path must be prefixed by `file://`
+
+`image_min_tokens`: Optional per-request override of `--image-min-tokens`. See [Image token limits](#image-token-limits). Default: use the server value.
+
+`image_max_tokens`: Optional per-request override of `--image-max-tokens`. See [Image token limits](#image-token-limits). Default: use the server value.
+
+### Image token limits
+
+For vision models with dynamic resolution (for example Gemma 4 V or Qwen-VL), the number of tokens used by an image depends on its size, bounded by a minimum and a maximum token budget. The budget is set at startup via `--image-min-tokens` / `--image-max-tokens` (default: read from the model), and can be overridden per request with the top-level `image_min_tokens` / `image_max_tokens` fields (supported by `/completion`, `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/embeddings` and the token-count endpoints).
+
+Semantics of a per-request override:
+
+- The request values must be positive and `image_min_tokens` must not exceed `image_max_tokens`, otherwise the request fails with `400`.
+- If the server was started with `--image-min-tokens` / `--image-max-tokens`, the request values are clamped into that range (for example, with `--image-max-tokens 2240`, a request of `image_max_tokens: 4480` is clamped to `2240`).
+- If the CLI args are not set, the request values are used as-is (they can exceed the model defaults).
+- The `detail` hint on an image part pins that image inside the resulting range: `low` uses `min_tokens` for both bounds, `high` uses `max_tokens`, `auto` keeps the range.
+
+Note: on models without dynamic resolution, these parameters have no effect.
+
+### `detail` on input_image (Responses API)
+
+`input_image.detail` accepts the same `low` / `high` / `auto` values as the `detail` field of an `image_url` part in chat completions.
+
+### Image token limits on /v1/embeddings and token-count endpoints
+
+`/v1/embeddings` and `/embeddings` accept the same `image_min_tokens` / `image_max_tokens` fields and the same `detail` hints on `image_url` parts. The token-count endpoints (`/v1/chat/completions/input_tokens`, `/v1/responses/input_tokens`, `/v1/messages/count_tokens`) also accept `image_min_tokens` / `image_max_tokens`, so the reported counts match the ones used for generation.
 
 *Examples:*
 
@@ -1848,7 +1878,7 @@ Each object gives one embedding. This input shape is not part of the OpenAI Embe
   }'
   ```
 
-- `input` as multimodal content
+- `input` as multimodal content (also accepts the top-level `image_min_tokens` / `image_max_tokens` fields and the `detail` hint on `image_url` parts, see [Image token limits](#image-token-limits))
 
   ```shell
   curl http://localhost:9931/v1/embeddings \

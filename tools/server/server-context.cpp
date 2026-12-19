@@ -1133,6 +1133,9 @@ public:
         return mtmd_cap.chat;
     }
 
+    // cap for per-request image_max_tokens (derived from n_ubatch), INT32_MAX if not applicable
+    int32_t image_max_tokens_cap = INT32_MAX;
+
     server_decision_context decision;
 
     server_queue    queue_tasks;
@@ -1508,12 +1511,16 @@ private:
                 const bool is_mixed = use_mixed_batch();
                 if (is_mixed || mmproj_usage.use_non_causal) {
                     const int n_max = is_mixed ? n_ubatch / 2 : n_ubatch;
+                    if (n_max > 0) {
+                        image_max_tokens_cap = n_max;
+                    }
                     if (mmproj_usage.image_max_tokens > n_max) {
                         SRV_WRN("cap image_max_tokens (original=%d) to %d (n_ubatch = %d) because %s\n", mmproj_usage.image_max_tokens, n_max, n_ubatch,
                                 is_mixed ? "the model processes the prompt in one ubatch" : "model needs non-causal attention on image");
                         SRV_WRN("%s\n", "increase n_ubatch (-ub) to increase vision token budget");
                         mparams.image_max_tokens = n_max;
                         mparams.image_min_tokens = std::min(mparams.image_min_tokens, n_max);
+                        image_max_tokens_cap = n_max;
                     }
                 }
             }
@@ -5736,13 +5743,79 @@ void server_context::set_video_decoder(const mtmd_helper_video_decoder * decoder
 // server_routes
 //
 
+// resolve the per-request media options: the image token limits start from the context
+// range (CLI args or model defaults), then the request overrides are applied and clamped
+static server_media_options resolve_media_options(
+        const json & data,
+        const common_params & params,
+        const server_context_impl & ctx_server) {
+    server_media_options opts;
+    if (ctx_server.mctx == nullptr) {
+        if ((data.contains("image_min_tokens") && !data.at("image_min_tokens").is_null()) ||
+            (data.contains("image_max_tokens") && !data.at("image_max_tokens").is_null())) {
+            throw std::invalid_argument("image_min_tokens / image_max_tokens require a multimodal model (mmproj)");
+        }
+        return opts;
+    }
+
+    int32_t ctx_min = -1, ctx_max = -1;
+    mtmd_get_image_token_limits(ctx_server.mctx, &ctx_min, &ctx_max);
+
+    auto parse_req = [&data](const char * key) {
+        if (!data.contains(key) || data.at(key).is_null()) {
+            return -1;
+        }
+        if (!data.at(key).is_number_integer()) {
+            throw std::invalid_argument(std::string(key) + " must be a positive integer");
+        }
+        const int64_t val = data.at(key).get<int64_t>();
+        if (val <= 0 || val > INT32_MAX) {
+            throw std::invalid_argument(std::string(key) + " must be a positive integer");
+        }
+        return static_cast<int>(val);
+    };
+
+    const int req_min = parse_req("image_min_tokens");
+    const int req_max = parse_req("image_max_tokens");
+
+    const int min_tokens = req_min > 0 ? req_min : ctx_min;
+    const int max_tokens = req_max > 0 ? req_max : ctx_max;
+
+    // clamp to the range enforced by the CLI args, if any
+    if (params.image_min_tokens > 0) {
+        opts.min_tokens = std::max(min_tokens, params.image_min_tokens);
+    } else {
+        opts.min_tokens = min_tokens;
+    }
+    if (params.image_max_tokens > 0) {
+        opts.max_tokens = max_tokens > 0 ? std::min(max_tokens, params.image_max_tokens) : params.image_max_tokens;
+    } else {
+        opts.max_tokens = max_tokens;
+    }
+
+    if (opts.min_tokens > 0 && opts.max_tokens > 0 && opts.min_tokens > opts.max_tokens) {
+        throw std::invalid_argument("image_min_tokens must not exceed image_max_tokens");
+    }
+
+    // keep the image within the ubatch budget
+    if (opts.max_tokens > 0 && ctx_server.image_max_tokens_cap < opts.max_tokens) {
+        opts.max_tokens = ctx_server.image_max_tokens_cap;
+        if (opts.min_tokens > opts.max_tokens) {
+            opts.min_tokens = opts.max_tokens;
+        }
+    }
+
+    return opts;
+}
+
 std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const server_http_req & req,
             server_task_type type,
             const json & data,
             const std::vector<raw_buffer> & files,
             task_response_type res_type,
-            const common_chat_session & chat_session) {
+            const common_chat_session & chat_session,
+            const std::vector<server_media_detail> & media_details) {
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
 
     auto res = create_response();
@@ -5779,15 +5852,18 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // process prompt
         std::vector<server_tokens> inputs;
 
+        server_media_options media_options = resolve_media_options(data, params, ctx_server);
+        media_options.details = media_details;
+
         if (chat_session.has_template()) {
             // OAI compatible chat path, the session holds the rendered prompt split into template and user input parts
-            inputs.push_back(tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat_session, files, params.chat_input_special, ctx_server.init_opt));
+            inputs.push_back(tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat_session, files, params.chat_input_special, ctx_server.init_opt, media_options));
         } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
             // OAI compatible path with MTMD and a raw prompt string. TODO It can be moved to the path below.
-            inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
+            inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt, media_options));
         } else {
             // Everything else, including multimodal completions.
-            inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
+            inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt, media_options);
         }
 
         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
@@ -6463,6 +6539,7 @@ void server_routes::init_routes() {
     this->post_chat_completions = [this](const server_http_req & req) {
         auto res = create_response();
         std::vector<raw_buffer> files;
+        std::vector<server_media_detail> media_details;
         json body = json::parse(req.body);
         common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
@@ -6470,14 +6547,16 @@ void server_routes::init_routes() {
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            media_details);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_OAI_CHAT,
-            session);
+            session,
+            media_details);
     };
 
     this->post_chat_completions_tok = [this](const server_http_req & req) {
@@ -6524,6 +6603,7 @@ void server_routes::init_routes() {
     this->post_responses_oai = [this](const server_http_req & req) {
         auto res = create_response();
         std::vector<raw_buffer> files;
+        std::vector<server_media_detail> media_details;
         json body = server_chat_convert_responses_to_chatcmpl(json::parse(req.body));
         SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
@@ -6533,14 +6613,16 @@ void server_routes::init_routes() {
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            media_details);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_OAI_RESP,
-            session);
+            session,
+            media_details);
     };
 
     this->post_responses_tok_oai = [this](const server_http_req & req) {
@@ -6556,6 +6638,7 @@ void server_routes::init_routes() {
         }
 
         std::vector<raw_buffer> files;
+        std::vector<server_media_detail> media_details; // audio only, no image detail
         json body = convert_transcriptions_to_chatcmpl(
             json::parse(req.body),
             meta->chat_params.tmpls.get(),
@@ -6570,6 +6653,7 @@ void server_routes::init_routes() {
             meta->chat_params,
             files,
             session,
+            media_details,
             /* allow_media_marker_parts */ true);
         return handle_completions_impl(
             req,
@@ -6577,7 +6661,8 @@ void server_routes::init_routes() {
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_OAI_ASR,
-            session);
+            session,
+            media_details);
     };
 
     // realtime transcription over websocket, modeled after the OpenAI realtime API
@@ -6824,6 +6909,7 @@ void server_routes::init_routes() {
     this->post_anthropic_messages = [this](const server_http_req & req) {
         auto res = create_response();
         std::vector<raw_buffer> files;
+        std::vector<server_media_detail> media_details;
         json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
         SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
@@ -6833,14 +6919,16 @@ void server_routes::init_routes() {
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            media_details);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_ANTHROPIC,
-            session);
+            session,
+            media_details);
     };
 
     this->post_anthropic_count_tokens = [this](const server_http_req & req) {
@@ -6851,6 +6939,7 @@ void server_routes::init_routes() {
     this->post_apply_template = [this](const server_http_req & req) {
         auto res = create_response();
         std::vector<raw_buffer> files; // dummy, unused
+        std::vector<server_media_detail> media_details; // dummy, unused
         common_chat_session session;   // dummy, unused
         json body = json::parse(req.body);
         json data = oaicompat_chat_params_parse(
@@ -6858,7 +6947,8 @@ void server_routes::init_routes() {
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            media_details); // dummy, unused
         res->ok({{ "prompt", std::move(data.at("prompt")) }});
         return res;
     };
@@ -7273,11 +7363,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
     }
 
     // same shapes as tokenize_input_prompts(), plus OAI content: { "content": [ { "type": "text"|"image_url"|"input_audio"|"input_video", ... } ] }
+    server_media_options media_options = resolve_media_options(body, params, ctx_server);
     auto tokenize_entry = [&](const json & p) {
         if (p.is_object() && p.contains("content")) {
-            return tokenize_oai_content_array(ctx_server.vocab, ctx_server.mctx, meta->chat_params, p.at("content"), true, true, ctx_server.init_opt);
+            return tokenize_oai_content_array(ctx_server.vocab, ctx_server.mctx, meta->chat_params, p.at("content"), true, true, ctx_server.init_opt, media_options);
         }
-        return tokenize_input_subprompt(ctx_server.vocab, ctx_server.mctx, p, true, true, ctx_server.init_opt);
+        return tokenize_input_subprompt(ctx_server.vocab, ctx_server.mctx, p, true, true, ctx_server.init_opt, media_options);
     };
 
     // dispatch to the appropriate tokenizer based on the shape of the input
@@ -7705,6 +7796,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
     json body = json::parse(req.body);
     bool is_oai = false;
 
+    server_media_options media_options = resolve_media_options(body, params, ctx_server);
+
     switch (res_type) {
         case TASK_RESPONSE_TYPE_OAI_CHAT:
             {
@@ -7725,13 +7818,16 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
     }
 
     common_chat_session session;
+    std::vector<server_media_detail> media_details;
     oaicompat_chat_params_parse(
             ctx_server.vocab,
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            media_details);
 
+    media_options.details = std::move(media_details);
     size_t n_tokens = tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, session, files, params.chat_input_special, ctx_server.init_opt, /* is_placeholder */ true).size();
 
     json response = {{"input_tokens", static_cast<int64_t>(n_tokens)}};

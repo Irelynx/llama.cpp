@@ -83,6 +83,13 @@ struct mtmd_input_text {
     bool parse_special;
 };
 
+// per-bitmap override of the image token limits of the context
+// only used by vision models with dynamic resolution, -1 = keep ctx defaults
+struct mtmd_image_token_limits {
+    int32_t min_tokens; // -1 = default
+    int32_t max_tokens; // -1 = default
+};
+
 struct mtmd_input_part {
     // only text or bitmap can be set, not both
     const struct mtmd_input_text * text;
@@ -182,6 +189,10 @@ MTMD_API struct mtmd_video_config mtmd_get_video_config(const mtmd_context * ctx
 // get the current marker string
 MTMD_API const char * mtmd_get_marker(const mtmd_context * ctx);
 
+// get the effective image token limits of the context (set via mtmd_context_params or model metadata)
+// returns -1 for values that are not set or not applicable (e.g. fixed-resolution models)
+MTMD_API void mtmd_get_image_token_limits(const mtmd_context * ctx, int32_t * min_tokens, int32_t * max_tokens);
+
 // mtmd_bitmap
 //
 // if bitmap is image:
@@ -221,6 +232,11 @@ MTMD_API void         mtmd_bitmap_set_mergeable(mtmd_bitmap * bitmap, bool merge
 MTMD_API void         mtmd_bitmap_set_is_video(mtmd_bitmap * bitmap, bool is_video);
 // transcript of an audio bitmap is optional, some TTS models use it to clone the speaker voice more closely (--tts-speaker-text)
 MTMD_API void         mtmd_bitmap_set_transcript(mtmd_bitmap * bitmap, const char * transcript);
+// override the image token limits of the context for this bitmap
+// only used by vision models with dynamic resolution, -1 = keep ctx defaults
+// ignored for audio; takes effect during mtmd_tokenize()
+MTMD_API void         mtmd_bitmap_set_token_limits(mtmd_bitmap * bitmap, int32_t min_tokens, int32_t max_tokens);
+
 
 // mtmd_bitmap lazy
 //

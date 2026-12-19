@@ -1101,13 +1101,39 @@ static void load_mtmd_bitmaps(
         mtmd_context * mctx,
         const std::vector<raw_buffer> & files,
         const mtmd_helper_init_opt & init_opt,
+        const server_media_options & media_options,
         bool is_placeholder,
         mtmd::bitmaps & bitmaps,
         std::vector<mtmd_helper::video_ptr> & videos) {
-    for (auto & file : files) {
+    for (size_t i = 0; i < files.size(); i++) {
+        auto & file = files[i];
         auto out = mtmd_helper_bitmap_init_from_buf(mctx, file.data(), file.size(), is_placeholder, init_opt);
         if (!out.bitmap) {
             throw std::runtime_error("Failed to load image or audio file");
+        }
+        if (!mtmd_bitmap_is_audio(out.bitmap) && !out.video_ctx) {
+            // per-request image token limits, applied to image bitmaps only
+            int min_tokens = media_options.min_tokens;
+            int max_tokens = media_options.max_tokens;
+            switch (media_options.detail_at(i)) {
+                case MEDIA_DETAIL_LOW:
+                    {
+                        // pin the image to the minimum budget
+                        min_tokens = media_options.min_tokens;
+                        max_tokens = media_options.min_tokens;
+                    }
+                    break;
+                case MEDIA_DETAIL_HIGH:
+                    {
+                        // pin the image to the maximum budget
+                        min_tokens = media_options.max_tokens;
+                        max_tokens = media_options.max_tokens;
+                    }
+                    break;
+                default:
+                    break;
+            }
+            mtmd_bitmap_set_token_limits(out.bitmap, min_tokens, max_tokens);
         }
         bitmaps.entries.emplace_back(out.bitmap);
         if (out.video_ctx) {
@@ -1121,11 +1147,12 @@ server_tokens process_mtmd_prompt(
         const std::string & prompt,
         const std::vector<raw_buffer> & files,
         const mtmd_helper_init_opt & init_opt,
+        const server_media_options & media_options,
         bool is_placeholder) {
     // these will be freed upon going out of scope
     mtmd::bitmaps bitmaps;
     std::vector<mtmd_helper::video_ptr> videos;
-    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos);
+    load_mtmd_bitmaps(mctx, files, init_opt, media_options, is_placeholder, bitmaps, videos);
     // process prompt
     std::vector<server_tokens> inputs;
     // multimodal
@@ -1156,6 +1183,7 @@ server_tokens tokenize_chat_prompt(
         const std::vector<raw_buffer> & files,
         bool chat_input_special,
         const mtmd_helper_init_opt & init_opt,
+        const server_media_options & media_options,
         bool is_placeholder) {
     // with chat_input_special, the whole prompt is one template part
     const common_chat_prompt prompt = chat_input_special ? common_chat_prompt(session.prompt().str()) : session.prompt();
@@ -1210,7 +1238,7 @@ server_tokens tokenize_chat_prompt(
     // these will be freed upon going out of scope
     mtmd::bitmaps bitmaps;
     std::vector<mtmd_helper::video_ptr> videos;
-    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos);
+    load_mtmd_bitmaps(mctx, files, init_opt, media_options, is_placeholder, bitmaps, videos);
 
     std::vector<mtmd_input_text> texts(segs.size());
     std::vector<mtmd_input_part> parts(segs.size());
@@ -1242,7 +1270,7 @@ server_tokens tokenize_chat_prompt(
  * - "prompt": [12, 34, "string", 56, 78]
  * - "prompt": { "prompt_string": "string", "multimodal_data": [ "base64" ] }
  */
-server_tokens tokenize_input_subprompt(const llama_vocab * vocab, mtmd_context * mctx, const json & json_prompt, bool add_special, bool parse_special, const mtmd_helper_init_opt & init_opt) {
+server_tokens tokenize_input_subprompt(const llama_vocab * vocab, mtmd_context * mctx, const json & json_prompt, bool add_special, bool parse_special, const mtmd_helper_init_opt & init_opt, const server_media_options & media_options) {
     constexpr char JSON_STRING_PROMPT_KEY[] = "prompt_string";
     constexpr char JSON_MTMD_DATA_KEY[] = "multimodal_data";
     const bool has_mtmd = mctx != nullptr;
@@ -1265,7 +1293,7 @@ server_tokens tokenize_input_subprompt(const llama_vocab * vocab, mtmd_context *
             for (const auto & entry : json_prompt.at(JSON_MTMD_DATA_KEY)) {
                 files.push_back(base64_decode(entry));
             }
-            return process_mtmd_prompt(mctx, json_prompt.at(JSON_STRING_PROMPT_KEY), files, init_opt);
+            return process_mtmd_prompt(mctx, json_prompt.at(JSON_STRING_PROMPT_KEY), files, init_opt, media_options);
         } else {
             // Not multimodal, but contains a subobject.
             llama_tokens tmp = tokenize_mixed(vocab, json_prompt.at(JSON_STRING_PROMPT_KEY), add_special, parse_special);
@@ -1276,15 +1304,15 @@ server_tokens tokenize_input_subprompt(const llama_vocab * vocab, mtmd_context *
    }
 }
 
-std::vector<server_tokens> tokenize_input_prompts(const llama_vocab * vocab, mtmd_context * mctx, const json & json_prompt, bool add_special, bool parse_special, const mtmd_helper_init_opt & init_opt) {
+std::vector<server_tokens> tokenize_input_prompts(const llama_vocab * vocab, mtmd_context * mctx, const json & json_prompt, bool add_special, bool parse_special, const mtmd_helper_init_opt & init_opt, const server_media_options & media_options) {
     std::vector<server_tokens> result;
     if (json_prompt.is_array() && !json_is_array_and_contains_numbers(json_prompt)) {
         result.reserve(json_prompt.size());
         for (const auto & p : json_prompt) {
-            result.push_back(tokenize_input_subprompt(vocab, mctx, p, add_special, parse_special, init_opt));
+            result.push_back(tokenize_input_subprompt(vocab, mctx, p, add_special, parse_special, init_opt, media_options));
         }
     } else {
-        result.push_back(tokenize_input_subprompt(vocab, mctx, json_prompt, add_special, parse_special, init_opt));
+        result.push_back(tokenize_input_subprompt(vocab, mctx, json_prompt, add_special, parse_special, init_opt, media_options));
     }
     if (result.empty()) {
         throw std::invalid_argument("\"prompt\" must not be empty");
@@ -1458,13 +1486,43 @@ void handle_media(
         out_files.push_back(decoded_data);
     }
 }
+
+// parse the OpenAI-style "detail" hint of an image content part
+// the hint can be nested in the image_url object (chat completions) or next to it (responses)
+static server_media_detail oaicompat_parse_media_detail(const json & image_url, const json & part) {
+    const json & src = (image_url.contains("detail") && !image_url.at("detail").is_null()) ? image_url : part;
+    if (!src.contains("detail") || src.at("detail").is_null()) {
+        return MEDIA_DETAIL_AUTO;
+    }
+    if (!src.at("detail").is_string()) {
+        throw std::invalid_argument("image \"detail\" must be a string (expected \"low\", \"high\" or \"auto\")");
+    }
+    const std::string detail = src.at("detail").get<std::string>();
+    if (detail == "auto") {
+        return MEDIA_DETAIL_AUTO;
+    } else if (detail == "low") {
+        return MEDIA_DETAIL_LOW;
+    } else if (detail == "high") {
+        return MEDIA_DETAIL_HIGH;
+    }
+    throw std::invalid_argument("invalid image \"detail\" value (expected \"low\", \"high\" or \"auto\"), got: " + detail);
+}
+
 // load media files from an OAI content array, then replace each media part with a media marker text part
-static void oaicompat_content_load_media(json & content, const server_chat_params & opt, std::vector<raw_buffer> & out_files, const std::string & marker, bool allow_media_marker_parts = false) {
+static void oaicompat_content_load_media(
+        json & content,
+        const server_chat_params & opt,
+        std::vector<raw_buffer> & out_files,
+        std::vector<server_media_detail> & out_details,
+        const std::string & marker,
+        bool allow_media_marker_parts = false) {
     for (auto & p : content) {
         std::string type = json_value(p, "type", std::string());
         if (type == "media_marker" && allow_media_marker_parts) {
             // the caller already put the file in out_files
             p["text"] = marker;
+            out_details.push_back(MEDIA_DETAIL_AUTO);
+
 
         } else if (type == "image_url") {
             if (!opt.allow_image) {
@@ -1474,6 +1532,7 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
             json image_url = json_value(p, "image_url", json::object());
             std::string url = json_value(image_url, "url", std::string());
             handle_media(out_files, url, opt.media_path, opt.media_allow_private_urls);
+            out_details.push_back(oaicompat_parse_media_detail(image_url, p));
 
             p["type"] = "media_marker";
             p["text"] = marker;
@@ -1489,6 +1548,7 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
             std::string url  = json_value(input_audio, "data",
                                     json_value(input_audio, "url", std::string()));
             handle_media(out_files, url, opt.media_path, opt.media_allow_private_urls);
+            out_details.push_back(MEDIA_DETAIL_AUTO);
 
             p["type"] = "media_marker";
             p["text"] = marker;
@@ -1504,6 +1564,7 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
             std::string url  = json_value(input_video, "data",
                                     json_value(input_video, "url", std::string()));
             handle_media(out_files, url, opt.media_path, opt.media_allow_private_urls);
+            out_details.push_back(MEDIA_DETAIL_AUTO);
 
             p["type"] = "media_marker";
             p["text"] = marker;
@@ -1516,13 +1577,14 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
     }
 }
 
-server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context * mctx, const server_chat_params & opt, json content, bool add_special, bool parse_special, const mtmd_helper_init_opt & init_opt) {
+server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context * mctx, const server_chat_params & opt, json content, bool add_special, bool parse_special, const mtmd_helper_init_opt & init_opt, const server_media_options & media_options) {
     if (!content.is_array()) {
         throw std::invalid_argument("\"content\" must be an array");
     }
 
     std::vector<raw_buffer> files;
-    oaicompat_content_load_media(content, opt, files, get_media_marker());
+    std::vector<server_media_detail> details;
+    oaicompat_content_load_media(content, opt, files, details, get_media_marker());
 
     std::string prompt;
     for (const auto & p : content) {
@@ -1533,7 +1595,9 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
         return server_tokens(common_tokenize(vocab, prompt, add_special, parse_special), false);
     }
 
-    return process_mtmd_prompt(mctx, prompt, files, init_opt);
+    server_media_options opts = media_options;
+    opts.details = std::move(details);
+    return process_mtmd_prompt(mctx, prompt, files, init_opt, opts);
 }
 
 // used by /chat/completions endpoint
@@ -1543,6 +1607,7 @@ json oaicompat_chat_params_parse(
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
     common_chat_session & out_session,
+    std::vector<server_media_detail> & out_details,
     bool allow_media_marker_parts)
 {
     json llama_params;
@@ -1637,7 +1702,7 @@ json oaicompat_chat_params_parse(
             throw std::invalid_argument("Expected 'content' to be a string or an array");
         }
 
-        oaicompat_content_load_media(content, opt, out_files, media_marker, allow_media_marker_parts);
+        oaicompat_content_load_media(content, opt, out_files, out_details, media_marker, allow_media_marker_parts);
     }
 
     auto caps = common_chat_templates_get_caps(opt.tmpls.get());

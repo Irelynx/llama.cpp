@@ -34,13 +34,14 @@ struct mtmd_image_preprocessor {
     mtmd_image_preprocessor(const mtmd_hparams & hparams): hparams(hparams) {}
 
     virtual ~mtmd_image_preprocessor() = default;
-    virtual mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const = 0;
+    virtual mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img, const mtmd_image_token_limits & limits) const = 0;
     // frames of a video, which the video helper may have already sized
-    virtual mtmd_image_preproc_out preprocess_video_frame(const mtmd_image_u8 & img) const { return preprocess(img); }
+    virtual mtmd_image_preproc_out preprocess_video_frame(const mtmd_image_u8 & img) const { return preprocess(img, {}); }
     // frame size of a video with n_frames sampled frames, as the reference video processor; false if none
     virtual bool get_video_frame_size(int /*n_frames*/, int /*width*/, int /*height*/, mtmd_image_size & /*out*/) const { return false; }
     // model-specific max sampled video frames (0 = use template default)
     virtual int get_video_max_frames() const { return 0; }
+    void get_pixel_budget(const mtmd_image_token_limits & limits, int & min_pixels, int & max_pixels) const;
 };
 
 /**
@@ -67,7 +68,7 @@ struct mtmd_image_preprocessor {
 struct mtmd_image_preprocessor_llava_uhd : mtmd_image_preprocessor {
     mtmd_image_preprocessor_llava_uhd(const mtmd_model * model) : mtmd_image_preprocessor(model) {}
     mtmd_image_preprocessor_llava_uhd(const mtmd_hparams & hparams) : mtmd_image_preprocessor(hparams) {}
-    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img, const mtmd_image_token_limits & limits) const override;
 
     struct slice_coordinates {
         int x;
@@ -131,7 +132,7 @@ private:
 // downscale or upscale the input image to fixed size
 struct mtmd_image_preprocessor_fixed_size : mtmd_image_preprocessor {
     mtmd_image_preprocessor_fixed_size(const mtmd_model * model) : mtmd_image_preprocessor(model) {}
-    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img, const mtmd_image_token_limits & limits) const override;
 };
 
 // resize image to multiple of patch_size*n_merge, while preserving aspect ratio
@@ -140,15 +141,20 @@ struct mtmd_image_preprocessor_fixed_size : mtmd_image_preprocessor {
 struct mtmd_image_preprocessor_dyn_size : mtmd_image_preprocessor {
     mtmd_image_preprocessor_dyn_size(const mtmd_model * model) : mtmd_image_preprocessor(model) {}
     mtmd_image_preprocessor_dyn_size(const mtmd_hparams & hparams) : mtmd_image_preprocessor(hparams) {}
-    static mtmd_image_size get_target_size(const mtmd_hparams & hparams, const mtmd_image_size & original_size);
-    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
-    virtual mtmd_image_size target_size(const mtmd_image_size & original_size) const { return get_target_size(hparams, original_size); }
+    static mtmd_image_size get_target_size(const mtmd_hparams & hparams, const mtmd_image_size & original_size,
+                                           int min_pixels = -1, int max_pixels = -1);
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img, const mtmd_image_token_limits & limits) const override;
+    virtual mtmd_image_size target_size(const mtmd_image_size & original_size, const mtmd_image_token_limits & limits = {}) const {
+        int min_pixels, max_pixels;
+        get_pixel_budget(limits, min_pixels, max_pixels);
+        return get_target_size(hparams, original_size, min_pixels, max_pixels);
+    }
 };
 
 // Kimi-K2.5 / K3.1 navit_resize_image: scale down to the patch limits, then pad bottom-right with black to a multiple of patch_size*n_merge
 struct mtmd_image_preprocessor_kimik25 : mtmd_image_preprocessor {
     mtmd_image_preprocessor_kimik25(const mtmd_model * model) : mtmd_image_preprocessor(model) {}
-    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img, const mtmd_image_token_limits & limits) const override;
 };
 
 // Qwen3-VL, same as dyn_size for images, video frames are sized as Qwen3VLVideoProcessor
@@ -168,27 +174,28 @@ struct mtmd_image_preprocessor_qwen3vl : mtmd_image_preprocessor_dyn_size {
 // an image above image_input_max_pixels is first downscaled to it, as Pillow does (d1 media.py cap_pixels)
 struct mtmd_image_preprocessor_lfm3vl : mtmd_image_preprocessor_qwen3vl {
     using mtmd_image_preprocessor_qwen3vl::mtmd_image_preprocessor_qwen3vl;
-    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
-    mtmd_image_size target_size(const mtmd_image_size & original_size) const override;
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img, const mtmd_image_token_limits & limits) const override;
+    mtmd_image_size target_size(const mtmd_image_size & original_size, const mtmd_image_token_limits & limits = {}) const override;
 };
 
 // GLM 5.3 flash, similar to dyn_size, but each edge is aligned up to patch_size*n_merge, and max budget is met by a search over the height with the width scaled proportionally
 struct mtmd_image_preprocessor_glm5v : mtmd_image_preprocessor {
     mtmd_image_preprocessor_glm5v(const mtmd_model * model) : mtmd_image_preprocessor(model) {}
-    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img, const mtmd_image_token_limits & limits) const override;
 };
 
 // similar to mtmd_image_preprocessor_dyn_size, but cap the longest edge at hparams.image_longest_edge, while preserving aspect ratio
 struct mtmd_image_preprocessor_longest_edge : mtmd_image_preprocessor {
     mtmd_image_preprocessor_longest_edge(const mtmd_model * model) : mtmd_image_preprocessor(model) {}
-    static mtmd_image_size get_target_size(const mtmd_hparams & hparams, const mtmd_image_size & original_size);
-    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
+    static mtmd_image_size get_target_size(const mtmd_hparams & hparams, const mtmd_image_size & original_size,
+                                           int min_pixels = -1, int max_pixels = -1);
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img, const mtmd_image_token_limits & limits) const override;
 };
 
 // ref: inference/image_processor.py in the HF repo (DeepSeek-V4-Flash-Vision)
 struct mtmd_image_preprocessor_deepseek4v : mtmd_image_preprocessor {
     mtmd_image_preprocessor_deepseek4v(const mtmd_model * model) : mtmd_image_preprocessor(model) {}
-    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img, const mtmd_image_token_limits & limits) const override;
 
 private:
     struct grid_info {
@@ -204,7 +211,7 @@ private:
 // ref: inference/image_processor.py in the HF repo (DeepSeek-V4.1-Flash): plan_image_grid / load_image
 struct mtmd_image_preprocessor_deepseek41v : mtmd_image_preprocessor {
     mtmd_image_preprocessor_deepseek41v(const mtmd_model * model) : mtmd_image_preprocessor(model) {}
-    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img, const mtmd_image_token_limits & limits) const override;
     // target pixel size (multiples of patch_size) for an image of the given size, exposed for tests
     static void plan_grid(int width, int height, int p, int r, int max_n_token, int min_pixels,
                           int & best_width, int & best_height);
@@ -252,11 +259,12 @@ protected:
 // ref: https://github.com/huggingface/transformers/blob/v5.1.0/src/transformers/models/lfm2_vl/image_processing_lfm2_vl_fast.py
 struct mtmd_image_preprocessor_lfm2 : mtmd_image_preprocessor_llava_uhd {
     using mtmd_image_preprocessor_llava_uhd::mtmd_image_preprocessor_llava_uhd;
-    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img, const mtmd_image_token_limits & limits) const override;
     slice_instructions get_slice_instructions(const mtmd_image_size & original_size) const override;
 
-    static bool should_tile(const mtmd_hparams & hparams, const mtmd_image_size & original_size);
-    static mtmd_image_size smart_resize(const mtmd_hparams & hparams, const mtmd_image_size & original_size);
+    static bool should_tile(const mtmd_hparams & hparams, const mtmd_image_size & original_size, int max_pixels = -1);
+    static mtmd_image_size smart_resize(const mtmd_hparams & hparams, const mtmd_image_size & original_size,
+                                        int min_pixels = -1, int max_pixels = -1);
     static mtmd_image_size get_grid_layout(const mtmd_hparams & hparams, int height, int width);
 
 private:
@@ -266,23 +274,25 @@ private:
             const std::vector<mtmd_image_size> & target_ratios,
             int width, int height);
     static std::vector<mtmd_image_size> get_target_ratios(const mtmd_hparams & hparams);
+    // same as the virtual get_slice_instructions, but with per-image pixel budget overrides
+    slice_instructions get_slice_instructions_budget(const clip_image_size & original_size, int min_pixels, int max_pixels) const;
 };
 
 struct mtmd_image_preprocessor_idefics3 : mtmd_image_preprocessor_llava_uhd {
     mtmd_image_preprocessor_idefics3(const mtmd_model * model) : mtmd_image_preprocessor_llava_uhd(model) {}
-    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img, const mtmd_image_token_limits & limits) const override;
 };
 
 struct mtmd_image_preprocessor_internvl : mtmd_image_preprocessor_llava_uhd {
     mtmd_image_preprocessor_internvl(const mtmd_model * model) : mtmd_image_preprocessor_llava_uhd(model) {}
-    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img, const mtmd_image_token_limits & limits) const override;
 };
 
 // stretch the image to a grid of tiles, add a thumbnail if there is more than 1 tile
 // ref: https://github.com/huggingface/transformers/blob/main/src/transformers/models/cohere2_vision/image_processing_cohere2_vision.py
 struct mtmd_image_preprocessor_cohere2v : mtmd_image_preprocessor_llava_uhd {
     mtmd_image_preprocessor_cohere2v(const mtmd_model * model) : mtmd_image_preprocessor_llava_uhd(model) {}
-    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img, const mtmd_image_token_limits & limits) const override;
     slice_instructions get_slice_instructions(const mtmd_image_size & original_size) const override;
 };
 
@@ -295,7 +305,7 @@ struct mtmd_image_preprocessor_deepseekocr : mtmd_image_preprocessor {
           tile_size(hparams.preproc_tile_size),
           min_tiles(hparams.preproc_min_tiles),
           max_tiles(hparams.preproc_max_tiles) {}
-    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img, const mtmd_image_token_limits & limits) const override;
 
 private:
     bool fuse_row; // v1 fuses a tile-row into one image; v2 keeps tiles separate
@@ -315,7 +325,7 @@ private:
 // ref: https://huggingface.co/stepfun-ai/Step3-VL-10B/blob/main/processing_step3.py
 struct mtmd_image_preprocessor_step3vl : mtmd_image_preprocessor_llava_uhd {
     mtmd_image_preprocessor_step3vl(const mtmd_model * model) : mtmd_image_preprocessor_llava_uhd(model) {}
-    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img, const mtmd_image_token_limits & limits) const override;
     static slice_instructions build_slice_instructions(const mtmd_hparams & params, const mtmd_image_size & prepared_size);
 
 private:
@@ -342,19 +352,19 @@ private:
 
 struct mtmd_image_preprocessor_youtuvl : mtmd_image_preprocessor {
     mtmd_image_preprocessor_youtuvl(const mtmd_model * model) : mtmd_image_preprocessor(model) {}
-    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img, const mtmd_image_token_limits & limits) const override;
 };
 
 // llava-next "anyres": stacks the overview and all tiles into one image, assembled in a single graph
 struct mtmd_image_preprocessor_granite : mtmd_image_preprocessor_llava_uhd {
     mtmd_image_preprocessor_granite(const mtmd_model * model) : mtmd_image_preprocessor_llava_uhd(model) {}
-    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img, const mtmd_image_token_limits & limits) const override;
 };
 
 // pick the patch grid closest to the input aspect ratio under the per-image token cap, stretch-resize.
 struct mtmd_image_preprocessor_muse_glimmer : mtmd_image_preprocessor {
     mtmd_image_preprocessor_muse_glimmer(const mtmd_model * model) : mtmd_image_preprocessor(model) {}
-    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img, const mtmd_image_token_limits & limits) const override;
     mtmd_image_preproc_out preprocess_video_frame(const mtmd_image_u8 & img) const override;
     int get_video_max_frames() const override;
 };
@@ -362,5 +372,5 @@ struct mtmd_image_preprocessor_muse_glimmer : mtmd_image_preprocessor {
 // pad bottom-right to a multiple of patch_size*n_merge; resize only if the image is above image_max_pixels
 struct mtmd_image_preprocessor_inkling2v : mtmd_image_preprocessor {
     using mtmd_image_preprocessor::mtmd_image_preprocessor;
-    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img, const mtmd_image_token_limits & limits) const override;
 };

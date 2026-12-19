@@ -192,6 +192,119 @@ def test_vision_chat_completion_template_string_ops(content_expr: str, tmp_path)
         })
         assert res.status_code == 200, res.body
 
+def get_img_input_tokens_count(**kwargs):
+    global server
+    res = server.make_request("POST", "/chat/completions/input_tokens", data={
+        "temperature": 0.0,
+        "top_k": 1,
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "What is this:"},
+                {"type": "image_url", "image_url": {
+                    "url": get_img_url("IMG_URL_0"),
+                }},
+            ]},
+        ],
+        **kwargs,
+    })
+    return res
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"image_min_tokens": 99999, "image_max_tokens": 128},  # min > max
+        {"image_max_tokens": -5},                              # non-positive
+        {"image_min_tokens": 0},                               # non-positive
+    ]
+)
+def test_vision_chat_completion_image_token_limits_invalid(kwargs):
+    global server
+    server.start()
+    res = get_img_input_tokens_count(**kwargs)
+    assert res.status_code == 400
+
+
+def test_vision_chat_completion_image_token_limits_invalid_detail():
+    global server
+    server.start()
+    res = server.make_request("POST", "/chat/completions/input_tokens", data={
+        "temperature": 0.0,
+        "top_k": 1,
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "What is this:"},
+                {"type": "image_url", "image_url": {
+                    "url": get_img_url("IMG_URL_0"),
+                    "detail": "bogus",
+                }},
+            ]},
+        ],
+    })
+    assert res.status_code == 400
+
+
+def test_vision_chat_completion_image_token_limits_fixed_model():
+    # the test model has a fixed image size, so the token limits are ignored
+    # and the count must be identical with and without the overrides
+    global server
+    server.start()
+    res_default = get_img_input_tokens_count()
+    assert res_default.status_code == 200
+    res_override = get_img_input_tokens_count(image_min_tokens=8, image_max_tokens=8)
+    assert res_override.status_code == 200
+    assert res_default.body["input_tokens"] == res_override.body["input_tokens"]
+    res_detail = server.make_request("POST", "/chat/completions/input_tokens", data={
+        "temperature": 0.0,
+        "top_k": 1,
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "What is this:"},
+                {"type": "image_url", "image_url": {
+                    "url": get_img_url("IMG_URL_0"),
+                    "detail": "low",
+                }},
+            ]},
+        ],
+    })
+    assert res_detail.status_code == 200
+    assert res_detail.body["input_tokens"] == res_default.body["input_tokens"]
+
+
+def test_vision_completion_image_token_limits():
+    global server
+    server.start()
+    res = server.make_request("POST", "/completions", data={
+        "temperature": 0.0,
+        "top_k": 1,
+        "image_min_tokens": 8,
+        "image_max_tokens": 8,
+        "prompt": {
+            JSON_PROMPT_STRING_KEY: "What is this: <__media__>\n",
+            JSON_MULTIMODAL_KEY: [get_img_url("IMG_BASE64_0")],
+        },
+    })
+    assert res.status_code == 200
+
+
+def test_vision_embeddings_image_token_limits():
+    global server
+    server.server_embeddings = True
+    server.pooling = 'mean'
+    server.n_batch = 512
+    server.start()
+    res = server.make_request("POST", "/v1/embeddings", data={
+        "image_min_tokens": 8,
+        "image_max_tokens": 8,
+        "input": [
+            {"content": [
+                {"type": "text", "text": "What is this: "},
+                {"type": "image_url", "image_url": {"url": get_img_url("IMG_BASE64_URI_0"), "detail": "high"}},
+            ]},
+        ],
+    })
+    assert res.status_code == 200
+
 
 @pytest.mark.parametrize(
     "prompt, image_data, success, re_content",

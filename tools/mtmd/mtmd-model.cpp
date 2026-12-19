@@ -4997,6 +4997,14 @@ int mtmd_model::image_max_tokens() const {
     return hparams.image_max_pixels / patch_area;
 }
 
+int mtmd_model::image_min_tokens() const {
+    if (hparams.image_min_pixels <= 0) {
+        return -1;
+    }
+    const int patch_area = hparams.patch_size * hparams.patch_size * hparams.n_merge * hparams.n_merge;
+    return hparams.image_min_pixels / patch_area;
+}
+
 int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img, bool is_video) const {
     const auto & params = hparams;
     const int n_total = n_output_tokens(img, is_video);

@@ -1714,6 +1714,8 @@ struct mtmd_model {
 
     // max number of output tokens per image, -1 if not dynamic size
     int image_max_tokens() const;
+    // min number of output tokens per image, -1 if not dynamic size
+    int image_min_tokens() const;
 
     // TODO @ngxson : this is no longer correct with mtmd_batch API
     int n_temporal_merge() const;
