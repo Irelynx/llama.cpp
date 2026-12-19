@@ -275,7 +275,7 @@ private:
             int width, int height);
     static std::vector<mtmd_image_size> get_target_ratios(const mtmd_hparams & hparams);
     // same as the virtual get_slice_instructions, but with per-image pixel budget overrides
-    slice_instructions get_slice_instructions_budget(const clip_image_size & original_size, int min_pixels, int max_pixels) const;
+    slice_instructions get_slice_instructions_budget(const mtmd_image_size & original_size, int min_pixels, int max_pixels) const;
 };
 
 struct mtmd_image_preprocessor_idefics3 : mtmd_image_preprocessor_llava_uhd {

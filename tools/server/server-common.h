@@ -350,7 +350,7 @@ server_tokens process_mtmd_prompt(
                                         const std::string & prompt,
                                         const std::vector<raw_buffer> & files,
                                         const mtmd_helper_init_opt & init_opt,
-                                        const server_media_options & media_options = {}
+                                        const server_media_options & media_options = {},
                                         bool is_placeholder = false);
 
 // decode one media url (http/file/data-uri) into out_files; throws on failure

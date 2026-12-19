@@ -1241,11 +1241,11 @@ mtmd_image_size mtmd_image_preprocessor_lfm2::smart_resize(
     return img_tool::limit_long_edge({w_bar, h_bar}, align_size, max_px);
 }
 
-mtmd_image_preprocessor_llava_uhd::slice_instructions mtmd_image_preprocessor_lfm2::get_slice_instructions(const clip_image_size & original_size) const {
+mtmd_image_preprocessor_llava_uhd::slice_instructions mtmd_image_preprocessor_lfm2::get_slice_instructions(const mtmd_image_size & original_size) const {
     return get_slice_instructions_budget(original_size, hparams.image_min_pixels, hparams.image_max_pixels);
 }
 
-mtmd_image_preprocessor_llava_uhd::slice_instructions mtmd_image_preprocessor_lfm2::get_slice_instructions_budget(const clip_image_size & original_size, int min_pixels, int max_pixels) const {
+mtmd_image_preprocessor_llava_uhd::slice_instructions mtmd_image_preprocessor_lfm2::get_slice_instructions_budget(const mtmd_image_size & original_size, int min_pixels, int max_pixels) const {
     mtmd_image_preprocessor_llava_uhd::slice_instructions inst;
     inst.overview_size = smart_resize(hparams, original_size, min_pixels, max_pixels);
 

@@ -114,7 +114,7 @@ MAKE_TEST(test_pixtral_resize_opencv) {
     img.set_size({2, 2}, false);
     img.set_pixel(1, 0, {255, 0, 0});
     img.set_pixel(0, 1, {255, 0, 0});
-    const auto out = preproc.preprocess(img);
+    const auto out = preproc.preprocess(img, {});
     const auto & pixels = out.entries.at(0).get_ro_buf();
     // cv2.resize(..., interpolation=cv2.INTER_CUBIC) on a float32 checkerboard
     const float expected[] = {-0.23318481f, 0.16888428f, 0.83111572f, 1.23318481f};
@@ -123,7 +123,7 @@ MAKE_TEST(test_pixtral_resize_opencv) {
     }
 
     img.set_size({2, 2}, true);
-    const auto placeholder = preproc.preprocess(img);
+    const auto placeholder = preproc.preprocess(img, {});
     t.assert_true("placeholder", placeholder.entries.at(0).is_placeholder());
 }
 
@@ -203,7 +203,7 @@ MAKE_TEST(test_image_preprocessor_lfm3vl_input_max_pixels) {
     for (const auto & [size, expected] : cases) {
         mtmd_image_u8 img;
         img.set_size(size, true);
-        const mtmd_image_preproc_out out = preproc.preprocess(img);
+        const mtmd_image_preproc_out out = preproc.preprocess(img, {});
         if (!t.assert_equal(image_size_to_str(size) + " entries", (size_t) 1, out.entries.size())) {
             continue;
         }
@@ -366,7 +366,7 @@ MAKE_TEST(test_image_preprocessor_inkling2v) {
                 image.set_pixel(x, y, {uint8_t(x % 256), uint8_t(y % 256), 255});
             }
         }
-        const auto result = preproc.preprocess(image);
+        const auto result = preproc.preprocess(image, {});
         t.assert_equal("one image", size_t(1), result.entries.size());
         const auto & output = result.entries[0];
         t.assert_equal("width ceil", ((size.width + 39) / 40) * 40, output.nx());
@@ -385,7 +385,7 @@ MAKE_TEST(test_image_preprocessor_inkling2v) {
         }
         t.assert_true("pixels and negative padding", exact);
         image.set_size(size, true);
-        const auto placeholder = preproc.preprocess(image);
+        const auto placeholder = preproc.preprocess(image, {});
         t.assert_true("placeholder", placeholder.entries[0].is_placeholder());
         t.assert_equal("placeholder width", output.nx(), placeholder.entries[0].nx());
         t.assert_equal("placeholder height", output.ny(), placeholder.entries[0].ny());
@@ -395,7 +395,7 @@ MAKE_TEST(test_image_preprocessor_inkling2v) {
     mtmd_image_u8 large;
     large.set_size({1000, 300}, false);
     large.cpy_buf(std::vector<uint8_t>(1000 * 300 * 3, 17));
-    const auto capped = preproc.preprocess(large);
+    const auto capped = preproc.preprocess(large, {});
     t.assert_true("capped area", capped.entries[0].nx() * capped.entries[0].ny() <= hparams.image_max_pixels);
     t.assert_equal("capped width aligned", 0, capped.entries[0].nx() % 40);
     t.assert_equal("capped height aligned", 0, capped.entries[0].ny() % 40);
